@@ -68,11 +68,10 @@
 # Pacemaker reads /etc/sysconfig/pacemaker only at service start.
 - name: Work around the aws flake failures in pacemaker
   when:
-    - ansible_facts['distribution_version'] == '16.1'
+    - ansible_facts['distribution_major_version'] == '16'
     - ansible_facts.packages['aws-cli-cmd'] is defined
     - ansible_facts.packages['flake-pilot-podman'] is defined
-    - ansible_facts.packages['flake-pilot-podman'][0].version is version('3.1.45', '<=')
-    - (ansible_facts.packages['pacemaker'][0].version ~ '-' ~ ansible_facts.packages['pacemaker'][0].release) is version('3.0.3+20260728.7052efa194-160100.2.8', '<=')
+    - ansible_facts.packages['flake-pilot-podman'][0].version is version('3.1.51', '<=')
   block:
     - name: Softfail for aws flake in pacemaker
       ansible.builtin.debug:
