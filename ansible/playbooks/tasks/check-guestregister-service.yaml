@@ -62,8 +62,10 @@
       failed_when: false
       when: guestregister_systemctl_status.rc | default(0) != 0
 
+    # -b limits the snapshot to the current boot: the persistent journal can
+    # carry entries from the image build, which must not drive classification.
     - name: Get journalctl for guestregister.service
-      ansible.builtin.command: journalctl -u guestregister.service --no-pager
+      ansible.builtin.command: journalctl -b -u guestregister.service --no-pager
       register: guestregister_logs
       changed_when: false
       failed_when: false
@@ -89,6 +91,24 @@
         set -o pipefail
         grep "THROW" /var/log/zypper.log
       register: zypper_log_throw
+      failed_when: false
+      changed_when: false
+
+    # Keep only the lines since the last boot. The image build writes old lines
+    # to zypper.log, and these lines can cause a wrong error family. Each line
+    # starts with a local "YYYY-MM-DD HH:MM:SS" timestamp. The boot time is
+    # calculated in the same format, thus a string comparison is sufficient.
+    # One grep covers both zypper-based failure families (plugin timeout and
+    # lock race); classification searches only the decisive line of each.
+    # All matching lines are kept, so an early decisive line cannot be cut
+    # off; the summary display below caps the output at the last 100 lines.
+    - name: Search zypper.log since the last boot for plugin timeout and lock lines
+      ansible.builtin.shell: |
+        set -o pipefail
+        since="$(date -d "@$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))" '+%F %T')"
+        grep -E "Not ready to read within timeout|urlresolver/susecloud|System management is locked" /var/log/zypper.log \
+          | awk -v since="$since" 'substr($0, 1, 19) >= since'
+      register: zypper_log_since_boot
       failed_when: false
       changed_when: false
 
@@ -134,6 +154,7 @@
           - "Cloudregister Errors Summary: {{ tailored_cloudregister_errors.stdout_lines | default('None found') }}"
           - "Zypper Log Lock Errors: {{ zypper_log_lock_error.stdout_lines | default('None found') }}"
           - "Zypper Log throws: {{ zypper_log_throw.stdout_lines | default('None found') }}"
+          - "Zypper Log Since Boot (plugin timeout/urlresolver/lock): {{ zypper_log_since_boot.stdout_lines[-100:] | default('None found') }}"
           - "Racing PIDs and Commands: {{ racing_pids_discovery.stdout_lines | default('No racing PIDs identified') }}"
           - "Clean-up/Reset detected: {{ 'Removing' in (tailored_cloudregister_errors.stdout | default('')) }}"
           - "SMT entries in /etc/hosts: {{ hosts_smt_entries.stdout_lines | default('Not found') }}"
@@ -242,6 +263,20 @@
       delay: 5
       failed_when: false
 
+    # The first journalctl snapshot above was taken before the restart, so the
+    # restart attempt's own errors (stale credentials of the just-deleted
+    # system) are not in it. Grep only the credential error lines since boot
+    # instead of dumping the whole journal a second time; -b keeps out any
+    # persistent journal from the image build.
+    - name: Get credential errors from the guestregister.service journal since boot
+      ansible.builtin.shell: |
+        set -o pipefail
+        journalctl -b -u guestregister.service --no-pager \
+          | grep -E "Invalid system credentials|No matching credentials file found"
+      register: guestregister_credential_errors
+      failed_when: false
+      changed_when: false
+
     - name: Check for registration
       ansible.builtin.command: SUSEConnect -s
       register: recovery_reg_stat
@@ -257,10 +292,74 @@
       when:
         - recovery_reg_stat.stdout is defined
 
-    - name: Softfail for bsc#1254984
+    # Classify the boot registration failure into a known family and emit the
+    # [OSADO][softfail] marker only when a known family matches AND the host
+    # did not recover. First match wins, ordered by upstream causality
+    # (trigger -> amplifier -> consequence). The zypper-lock-race family
+    # carries no reference on purpose: bsc#1254984 is RESOLVED FIXED, and the
+    # explicit path (registration-diagnostics.yaml) classifies zypper-lock
+    # without a reference for the same reason.
+    - name: Initialize the boot registration error family
+      ansible.builtin.set_fact:
+        bootreg_error_family: "unknown"
+        bootreg_error_hint: "No known signature matched. Review the diagnostics above."
+        bootreg_error_reference: ""
+
+    - name: Set whether the host recovered after the restart
+      ansible.builtin.set_fact:
+        bootreg_recovered: "{{ 'ActiveState=inactive' in restart_state.stdout and 'Result=success' in restart_state.stdout and not to_be_registered }}"
+
+    - name: Classify the boot registration failure as a susecloud plugin timeout
+      ansible.builtin.set_fact:
+        bootreg_error_family: "plugin-timeout"
+        bootreg_error_hint: "susecloud plugin region-server lookup exceeded libzypp's 30 s plugin timeout"
+        bootreg_error_reference: "bsc#1294169"
+      when:
+        - bootreg_error_family == "unknown"
+        # Only the timeout line classifies: the urlresolver/susecloud lines are
+        # logged on every RESOLVEURL call, on healthy nodes too.
+        - (zypper_log_since_boot.stdout | default('')) is search("Not ready to read within timeout")
+
+    - name: Classify the boot registration failure as an undetermined module
+      ansible.builtin.set_fact:
+        bootreg_error_family: "undetermined-module"
+        bootreg_error_hint: "a module registration ended 'undetermined' during boot registration"
+        bootreg_error_reference: "bsc#1275998"
+      when:
+        - bootreg_error_family == "unknown"
+        # /var/log/cloudregister is not filtered to the current boot, so the
+        # journal is the only source classified on.
+        - (guestregister_logs.stdout | default('')) is search("Module registration status for .* undetermined")
+
+    - name: Classify the boot registration failure as a zypper lock race
+      ansible.builtin.set_fact:
+        bootreg_error_family: "zypper-lock-race"
+        bootreg_error_hint: "zypper lock contention during boot registration (original bsc#1254984 signature)"
+        bootreg_error_reference: ""
+      when:
+        - bootreg_error_family == "unknown"
+        - (zypper_log_since_boot.stdout | default('')) is search("System management is locked")
+
+    - name: Classify the boot registration failure as invalid system credentials
+      ansible.builtin.set_fact:
+        bootreg_error_family: "invalid-credentials"
+        bootreg_error_hint: "update server rejected the system credentials; stale credentials after a broken registration"
+        bootreg_error_reference: "bsc#1257756"
+      when:
+        - bootreg_error_family == "unknown"
+        - (guestregister_credential_errors.stdout | default('')) is search("Invalid system credentials|No matching credentials file found")
+
+    - name: Report the boot registration failure reference
       ansible.builtin.debug:
-        msg:
-          - "[OSADO][softfail] bsc#1254984"
+        msg: "[OSADO][softfail] {{ bootreg_error_reference }} {{ bootreg_error_family }} {{ bootreg_error_hint }}"
+      when:
+        - bootreg_error_reference | length > 0
+        - not bootreg_recovered
+
+    - name: Report the boot registration failure family for recovered hosts
+      ansible.builtin.debug:
+        msg: "BOOTREG: {{ bootreg_error_family }}: {{ bootreg_error_hint }} (host recovered, no tag)"
+      when: bootreg_recovered
 
     - name: Fail if guestregister.service is not in the expected state
       ansible.builtin.assert:
@@ -268,4 +367,4 @@
           - "'ActiveState=inactive' in restart_state.stdout"
           - "'Result=success' in restart_state.stdout"
           - "not to_be_registered"
-        fail_msg: "FATAL: guestregister.service is not in the expected state (inactive/success) after retries. Check logs above for details."
+        fail_msg: "FATAL: guestregister.service is not in the expected state (inactive/success) after retries. BOOTREG: {{ bootreg_error_family }}: {{ bootreg_error_hint }} Check logs above for details."
