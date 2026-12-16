@@ -38,6 +38,41 @@
       ansible.builtin.command: which SUSEConnect
       changed_when: false
 
+    # Detect cloud platform
+    - name: Detect cloud platform
+      ansible.builtin.include_tasks:
+        ./tasks/detect-cloud-platform.yaml
+
+    # Workaround for bsc#1294169:
+    - name: Workaround for zypper plugin timeout bsc#1294169
+      when: cloud_platform_is_azure | default(false)
+      block:
+        - name: Softfail for zypper plugin timeout bsc#1294169
+          ansible.builtin.debug:
+            msg:
+              - "[OSADO][softfail] bsc#1294169 zypper plugin timeout during region server lookup"
+              - "[OSADO][softfail] Applying ZYPP_PLUGIN_TIMEOUT workaround on Azure"
+
+        - name: Set zypper plugin timeouts
+          ansible.builtin.lineinfile:
+            path: /etc/environment
+            regexp: "^{{ item.key }}="
+            line: "{{ item.key }}={{ item.value }}"
+            state: present
+          loop:
+            - { key: 'ZYPP_PLUGIN_RECEIVE_TIMEOUT', value: '120' }
+            - { key: 'ZYPP_PLUGIN_TIMEOUT', value: '120' }
+
+        - name: Preserve zypper timeouts in sudo
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/99-zypp-timeout
+            content: |
+              Defaults env_keep += "ZYPP_PLUGIN_RECEIVE_TIMEOUT ZYPP_PLUGIN_TIMEOUT"
+            owner: root
+            group: root
+            mode: '0440'
+            validate: '/usr/sbin/visudo -cf %s'
+
     - name: Run instance-flavor-check
       ansible.builtin.command: instance-flavor-check
       register: flavor
