@@ -8,17 +8,6 @@
   ansible.builtin.package_facts:
     manager: auto
 
-# patterns-cockpit is a dependency introduced in saptune 3.2.3 on SLES 16
-# and is expected to be eventually dropped.
-# https://bugzilla.suse.com/show_bug.cgi?id=1262794#c4 and https://bugzilla.suse.com/show_bug.cgi?id=1262794#c5
-- name: Softfail for patterns-cockpit saptune dependency
-  ansible.builtin.debug:
-    msg:
-      - "[OSADO][softfail] bsc#1262794 patterns-cockpit saptune dependency will be eventually removed"
-  when:
-    - ansible_facts.packages['saptune'][0].version is version('3.2.3', '>=')
-    - ansible_distribution_major_version == '16'
-
 - name: Collect TSX diagnostic information
   ansible.builtin.shell: |
     set -o pipefail
