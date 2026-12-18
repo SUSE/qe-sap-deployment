@@ -17,7 +17,7 @@
 
     - name: SAP HANA Post Install - Set '{{ sap_hana_install_sid | lower }}adm' to no expire
       ansible.builtin.shell: |
-          chage -m 0 -M 99999 -I -1 -E -1 {{ sap_hana_install_sid | lower }}adm
+          chage -M 99999 -I -1 -E -1 {{ sap_hana_install_sid | lower }}adm
       args:
         executable: /bin/bash
       become: true
