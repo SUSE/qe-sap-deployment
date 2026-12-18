@@ -50,8 +50,7 @@
         - name: Softfail for zypper plugin timeout bsc#1294169
           ansible.builtin.debug:
             msg:
-              - "[OSADO][softfail] bsc#1294169 zypper plugin timeout during region server lookup"
-              - "[OSADO][softfail] Applying ZYPP_PLUGIN_TIMEOUT workaround on Azure"
+              - "[OSADO][softfail] bsc#1294169 zypper plugin timeout during region server lookup, applying ZYPP_PLUGIN_TIMEOUT workaround on Azure"
 
         - name: Set zypper plugin timeouts
           ansible.builtin.lineinfile:
@@ -59,6 +58,8 @@
             regexp: "^{{ item.key }}="
             line: "{{ item.key }}={{ item.value }}"
             state: present
+            create: true
+            mode: '0644'
           loop:
             - { key: 'ZYPP_PLUGIN_RECEIVE_TIMEOUT', value: '120' }
             - { key: 'ZYPP_PLUGIN_TIMEOUT', value: '120' }
