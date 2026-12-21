@@ -20,26 +20,52 @@
       ansible.builtin.command: zypper lp
       changed_when: false
 
-    # Fully patch system
-    - name: Apply all available patches
-      community.general.zypper:
-        name: '*'
-        state: latest
-        type: patch
-        extra_args: '--with-interactive -l --with-optional'
+    # Fully patch system.
+    #
+    # ansible.builtin.command is deliberate: community.general.zypper runs on
+    # the target under the target's Python, and zypper patch can update
+    # python3 itself. A lazy import after the transaction can then mix old
+    # and new standard library code and crash, hiding the 102/103 that
+    # triggers the reboot below.
+    - name: Apply all available patches # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: >-
+          zypper --non-interactive patch --auto-agree-with-licenses
+          --no-recommends --with-interactive --with-optional
       environment:
         ZYPP_LOCK_TIMEOUT: '120'
       register: zypper_patch
-      until: zypper_patch.rc in [0, 102, 103]
+      # 7 is ZYPPER_EXIT_ZYPP_LOCKED: nothing was attempted yet. 103 is
+      # ZYPPER_EXIT_INF_RESTART_NEEDED: the run only updated the package
+      # manager itself, and zypper expects the same command again to install
+      # the rest; the module re-ran this internally, the command form must do
+      # it here. Every other code is an answer.
+      until: zypper_patch.rc not in [7, 103]
       retries: 5
       delay: 30
       failed_when: zypper_patch.rc not in [0, 102, 103]
-      changed_when: zypper_patch.rc == 102 or zypper_patch.changed
+      # zypper exits 0 both when it installed patches and when there was
+      # nothing to do, so the summary line is what tells them apart.
+      changed_when: zypper_patch.rc in [102, 103] or 'Nothing to do.' not in zypper_patch.stdout
+
+    # Second, independent source for "is a reboot pending". The flag lives on
+    # disk until the reboot happens, so it still answers correctly when the
+    # exit code above got lost or was inconclusive. On old zypper versions
+    # without the subcommand the task fails and simply contributes nothing.
+    - name: Check whether the system requires a reboot # noqa: command-instead-of-module
+      ansible.builtin.command: zypper --non-interactive needs-rebooting
+      register: zypper_needs_reboot
+      changed_when: false
+      failed_when: false
+
+    - name: Decide whether the reboot handler has to run
+      ansible.builtin.set_fact:
+        reboot_pending: "{{ (zypper_patch.rc | default(0)) in [102, 103] or zypper_needs_reboot.rc == 102 }}"
 
     - name: Proactively run zypper purge-kernels if reboot is requested
       ansible.builtin.command: zypper purge-kernels
       register: purge_kernels_result
-      when: zypper_patch.rc in [102, 103]
+      when: reboot_pending | bool
       changed_when: true
       failed_when: false
 
@@ -47,15 +73,17 @@
       ansible.builtin.debug:
         msg: "zypper purge-kernels execution time: {{ purge_kernels_result.delta }}"
       when:
-        - zypper_patch.rc in [102, 103]
+        - reboot_pending | bool
         - purge_kernels_result.rc == 0
 
     - name: Trigger reboot+zypp_wait handler if zypper exit code requires it
       ansible.builtin.debug:
-        msg: "Patches applied (zypper rc={{ zypper_patch.rc }}), triggering reboot"
+        msg: >-
+          Patches applied (zypper rc={{ zypper_patch.rc }},
+          needs-rebooting rc={{ zypper_needs_reboot.rc }}), triggering reboot
       changed_when: true
       notify: Reboot after patch
-      when: zypper_patch.rc in [102, 103]
+      when: reboot_pending | bool
 
   handlers:
     - name: Reboot the machine
