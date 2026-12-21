@@ -451,7 +451,7 @@
     # https://bugzilla.suse.com/show_bug.cgi?id=1262794#c4 and https://bugzilla.suse.com/show_bug.cgi?id=1262794#c5
     #
     # The conditions are collected into one fact rather than repeated on the
-    # four tasks below. Jinja 'and' short circuits, so the version dereference
+    # tasks below. Jinja 'and' short circuits, so the version dereference
     # is only evaluated on SLES 16 and only once saptune is known to be in the
     # package facts; the other way round a host without saptune dies with
     # "object of type 'dict' has no attribute 'saptune'" instead of skipping.
