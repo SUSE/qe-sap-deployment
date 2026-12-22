@@ -172,16 +172,21 @@
     - crm_cluster_init is changed
     - corosync_tuning_primary is changed
 
-# Since this task is right after a restart, the cluster may not be immediately ready.
-# Retries make sure the task is not aborted due to timing issues
+# `crm status` returns rc 0 as soon as the local Pacemaker IPC answers, even
+# when the cluster is not joinable (no DC elected yet, or daemons shutting
+# down). Wait for an elected DC and this node Online. Match the label and the
+# node name, not the whole line: its format varies with the Pacemaker version.
 - name: Check the cluster on primary
   ansible.builtin.command:
     cmd: crm status
   register: crm_status_primary
   until:
     - crm_status_primary.rc == 0
-  retries: 10
-  delay: 10
+    - "'Current DC: NONE' not in crm_status_primary.stdout"
+    - "'shutting down' not in crm_status_primary.stdout"
+    - crm_status_primary.stdout is search('Online:.*' ~ ansible_hostname)
+  retries: 12
+  delay: 5
   changed_when: false
   when: is_primary
 
@@ -198,8 +203,14 @@
 - name: Check the cluster on secondary
   ansible.builtin.command:
     cmd: crm status
-  when: not is_primary
+  register: crm_status_secondary
+  until:
+    - crm_status_secondary.rc == 0
+    - crm_status_secondary.stdout is search('Online:.*' ~ ansible_hostname)
+  retries: 6
+  delay: 5
   changed_when: false
+  when: not is_primary
 
 # Runs on all nodes: idempotent on the seed node, and it catches any drift on
 # the nodes that joined.
